@@ -7,12 +7,61 @@ import cv2
 import csv
 import datetime
 from pathlib import Path
+import threading
 
-#VIDEO_SRC     = 'rtsp://192.168.2.2:8554/video_rtsp_stream_0'
-VIDEO_SRC     ="rtsp://localhost:8554/video_rtsp_stream_0"
+VIDEO_SRC     = 'rtsp://192.168.2.2:8554/video_rtsp_stream_0'
+#VIDEO_SRC     ="rtsp://localhost:8554/video_rtsp_stream_0"
 
 # tested on https://hardwaretester.com/gamepad
 gamepad = vg.VX360Gamepad()
+
+
+class FrameSaverThread(threading.Thread):
+    """A background thread dedicated to saving frames to disk without blocking the video stream."""
+
+    def __init__(self, video_folder):
+        super().__init__()
+        self.running = True
+        self.daemon = True  # Allows program to exit if main thread dies
+
+        cap = cv2.VideoCapture(VIDEO_SRC)
+        cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
+        cap.set(cv2.CAP_PROP_FRAME_WIDTH, 1280)
+        cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 720)
+        self.cap = cap
+        self.video_folder = video_folder
+
+        if not cap.isOpened():
+            print("Video open failed")
+            sys.exit(1)
+        print("Video opened")
+
+    def run(self):
+        cap = self.cap
+        video_folder = self.video_folder
+        index = 0
+        while self.running:
+            ret, frame = cap.read()
+
+            if ret:
+                #ok, frame = cap.retrieve()  # retrieve actual frame
+                if True: #ok and frame is not None:
+                    print('saving frame')
+                    timestamp = getMillisecond() #datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
+                    fname = video_folder+"/frame-" + timestamp + ".jpg"
+                    index += 1
+                    cv2.imwrite(fname, frame)
+                    if cv2.waitKey(1) & 0xFF == 27:
+                        gamepad.press_button(vg.XUSB_BUTTON.XUSB_GAMEPAD_BACK)
+                        print("final disarm")
+                        break
+                else:
+                    print('failed')
+
+    def stop(self):
+        self.running = False
+
+
 
 # Maximum stick value
 MAX_AXIS = 1.0
@@ -26,8 +75,16 @@ ly = 0.0
 rx = 0.0
 ry = 0.0
 
+def getMillisecond():
+    now = datetime.datetime.now()
+    midnight = now.replace(hour=0, minute=0, second=0, microsecond=0)
+
+    # Total milliseconds since 12 AM
+    ms_since_midnight = int((now - midnight).total_seconds() * 1000)
+    return str(ms_since_midnight)
+
 def saveSession():
-    timestamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
+    timestamp = getMillisecond() #datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
     filename = f"output_{timestamp}.csv"
     with open(filename, "w", newline="", encoding="utf-8") as f:
         writer = csv.writer(f)
@@ -54,18 +111,17 @@ def ramp(current, target, rate, dt):
 
     return current
 
-video_folder = "./Frames"
+timestamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
+video_folder = "./Frames"+timestamp
 video_path = Path(video_folder)
 video_path.mkdir(parents=True, exist_ok=True)
+vid = FrameSaverThread(video_folder)
+vid.start()
 
-cap = cv2.VideoCapture(VIDEO_SRC)
-if not cap.isOpened():
-    print("Video open failed")
-    sys.exit(1)
-print("Video opened")
 
 data=[]
 last_time = time.time()
+index = 0
 
 while True:
 
@@ -77,15 +133,38 @@ while True:
     if keyboard.is_pressed('esc'):
         lx = ly = rx = ry = 0.0
 
-    # Targets
+    target_lx, target_ly, target_rx, target_ry = 0.0, 0.0, 0.0, 0.0
 
+    if keyboard.is_pressed('w'):
+        target_ly = MAX_AXIS
+    elif keyboard.is_pressed('s'):
+        target_ly = -MAX_AXIS
+
+
+    if keyboard.is_pressed('a'):
+        target_lx = -MAX_AXIS
+    elif keyboard.is_pressed('d'):
+        target_lx = MAX_AXIS
+
+
+    '''
+    # Targets
     target_lx = target_axis('a', 'd')      # sway
     target_ly = target_axis('s', 'w')      # surge
+    '''
 
     target_rx = target_axis('left', 'right')  # yaw
     target_ry = target_axis('down', 'up')     # heave
 
+    target_lx *= 0.3
+    target_ly *= 0.3
+    target_rx *= 0.3
+    target_ry *= 0.3
+
+    print('target: ', target_lx,',', target_ly,',', target_rx,',', target_ry)
+
     # Smooth ramp
+    #lx, ly, rx, ry = target_lx, target_ly, target_rx, target_ry
 
     lx = ramp(lx, target_lx, RAMP_RATE, dt)
     ly = ramp(ly, target_ly, RAMP_RATE, dt)
@@ -93,23 +172,18 @@ while True:
     rx = ramp(rx, target_rx, RAMP_RATE, dt)
     ry = ramp(ry, target_ry, RAMP_RATE, dt)
 
-    # Send to virtual controller
-    if any(v != 0 for v in (lx, ly, rx, ry)):
-        ret = cap.grab()
-        if ret:
-            ok, frame = cap.retrieve()  # retrieve actual frame
-            if ok and frame is not None:
-                cv2.imshow("Video", frame)
-                fname = video_folder+"/frame-" + str(len(data)) + ".jpg"
-                cv2.imwrite(fname, frame)
-                data.append((lx, ly, rx, ry, fname))
 
-                if cv2.waitKey(1) & 0xFF == 27:
-                    gamepad.press_button(vg.XUSB_BUTTON.XUSB_GAMEPAD_BACK)
-                    print("final disarm")
-                    break
-            else:
-                print('failed')
+    steering =  (lx, ly, rx, ry)
+    print(steering)
+
+    if any(v != 0 for v in steering):
+        timestamp = getMillisecond() #datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
+        data.append((lx, ly, rx, ry, timestamp))
+
+        if len(data) >= 200:
+            print('saving data')
+            saveSession()
+            data.clear()
 
 
     gamepad.left_joystick_float(
